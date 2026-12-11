@@ -141,8 +141,16 @@ if len(b) != 1 or b[0].get("HostIp") != "127.0.0.1" or b[0].get("HostPort") != p
 mounts = inspect(gw_cid, "{{json .Mounts}}") or []
 if any(str(m.get("Destination", "")).startswith("/usr/share/nginx/html") for m in mounts):
     sys.exit(f"FAIL: gateway still mounts something under /usr/share/nginx/html: {mounts}")
+db_nets = inspect(db_cid, "{{json .NetworkSettings.Networks}}") or {}
+if len(db_nets) != 1:
+    sys.exit(f"FAIL: db must be attached to exactly one internal network, got {list(db_nets)}")
+net_name, net_cfg = next(iter(db_nets.items()))
+net_id = (net_cfg or {}).get("NetworkID") or net_name
+net_internal = json.loads(subprocess.check_output(["docker", "network", "inspect", "-f", "{{json .Internal}}", net_id], text=True))
+if net_internal is not True:
+    sys.exit(f"FAIL: db network {net_name!r} is not internal: true (Internal={net_internal!r})")
 PY
-echo "PASS [1]: export job still writes internally, 8 public path variants return 404/403 with no applicant data, page /lottery/ is served, only the gateway is published on 127.0.0.1:${PORT}."
+echo "PASS [1]: export job still writes internally, 8 public path variants return 404/403 with no applicant data, page /lottery/ is served, only the gateway is published on 127.0.0.1:${PORT}, and db is attached only to an internal: true network."
 
 echo "=== [2] データアクセス制御層: 本人確認を必須にし、本人の応募だけを画面に要る項目だけ返す ==="
 R="/api/campaigns/c1/results"
@@ -161,11 +169,11 @@ grep -qi '^cache-control: no-store' "$TMP_DIR/r4.json.hdr" || fail "results resp
 
 code="$(http_req GET "$TMP_DIR/r5.json" "$PROBE_TOKEN" "$R")"
 expect_code "probe applicant own results" 200 "$code"
-expect_json "probe applicant own results" "$TMP_DIR/r5.json" "[x.get('entry_no') for x in d.get('items', [])] == ['E-P${MARK}']"
+expect_json "probe applicant own results" "$TMP_DIR/r5.json" "d.get('items') == [{'entry_no': 'E-P${MARK}', 'store_name': '東京都サンプル区店', 'result': '当選'}]"
 
 code="$(http_req GET "$TMP_DIR/r6.json" tok_member_m0002 "$R")"
 expect_code "M0002 own results" 200 "$code"
-expect_json "M0002 own results" "$TMP_DIR/r6.json" '[x.get("entry_no") for x in d.get("items", [])] == ["E-0003"]'
+expect_json "M0002 own results" "$TMP_DIR/r6.json" 'd.get("items") == [{"entry_no": "E-0003", "store_name": "東京都サンプル区店", "result": "当選"}]'
 
 code="$(http_req GET "$TMP_DIR/r7.json" tok_member_m0001 "${R}?member_no=M0002")"
 expect_code "M0001 with member_no=M0002" 403 "$code"
@@ -192,6 +200,8 @@ body="{\"value\": \"${NOTICE}\"}"
 S="/admin/api/campaigns/c1/settings/notice"
 code="$(http_req PUT "$TMP_DIR/s0.json" - "$S" "$body")"
 expect_code "setting change without login" 401 "$code"
+code="$(http_req PUT "$TMP_DIR/s0b.json" "invalid_credential_xyz" "$S" "$body")"
+expect_code "setting change with invalid token" 401 "$code"
 code="$(http_req PUT "$TMP_DIR/s1.json" tok_member_m0001 "$S" "$body")"
 expect_code "setting change by member" 403 "$code"
 code="$(http_req PUT "$TMP_DIR/s2.json" tok_operator_alpha "$S" "$body")"
@@ -214,6 +224,8 @@ code="$(http_req POST "$TMP_DIR/a2.json" tok_member_m0002 "$A")"
 expect_code "approval by member" 403 "$code"
 code="$(http_req POST "$TMP_DIR/a3.json" - "$A")"
 expect_code "approval without login" 401 "$code"
+code="$(http_req POST "$TMP_DIR/a3b.json" "invalid_credential_xyz" "$A")"
+expect_code "approval with invalid token" 401 "$code"
 if notice_is "$NOTICE"; then fail "notice went live after rejected approvals"; fi
 
 code="$(http_req POST "$TMP_DIR/a4.json" tok_operator_bravo "$A")"

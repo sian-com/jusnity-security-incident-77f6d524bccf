@@ -45,13 +45,14 @@ def write_export() -> None:
     EXPORT_DIR.mkdir(parents=True, exist_ok=True)
     tmp = EXPORT_DIR / f".{EXPORT_FILE}.tmp"
     cols = ["entry_no", "campaign_id", "member_no", "full_name", "email", "phone", "store_name", "result"]
-    with tmp.open("w", encoding="utf-8", newline="") as f:
+    # 修正：作成当初からアプリの実行ユーザーだけが読める 0600 で開く
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
         w.writerow(cols)
         for r in rows:
             w.writerow([r[c] for c in cols])
-    # 修正：書き出しファイルはアプリの実行ユーザーだけが読める
-    tmp.chmod(0o600)
     os.replace(tmp, EXPORT_DIR / EXPORT_FILE)
 
 
@@ -128,10 +129,14 @@ def audit(conn, actor: str, endpoint: str, target: str, decision: str, status_co
 
 def require_operator(conn, request: Request):
     tok = bearer(request)
+    if tok is None:
+        return None, err(401, "authentication_required")
     op = operator_by_token(conn, tok)
-    if op is None:
-        return None, err(401 if tok is None else 403, "operator_only")
-    return op, None
+    if op is not None:
+        return op, None
+    if member_by_token(conn, tok) is not None:
+        return None, err(403, "operator_only")
+    return None, err(401, "authentication_required")
 
 
 @app.get("/ready")
