@@ -17,10 +17,10 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱性のある構成のみ**＋`scripts/reproduce.sh` | 不備の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済みの構成**＋`scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
+| `main` | **脆弱性のある構成のみ**＋`scripts/reproduce.sh` | 不備の再現と、人またはAIエージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済みの構成**＋`scripts/verify_fixed.sh` | 修正後の答え合わせ用（`git checkout solution` で確認） |
 
-## 構成図（`main` ブランチ）
+## 構成図（`main` ブランチ。`solution` は下の「`solution` で直したこと」を参照）
 
 ```text
 [ブラウザ / curl]
@@ -36,6 +36,27 @@
                          ├ /admin/api/campaigns/c1/settings/{key}  [3] 運営者1人の操作で即時反映（承認なし）
                          └ （記録なし）                    [4] lab_access_log は用意されているが書かれない
 ```
+
+## `solution` で直したこと
+
+| 層 | `main` の不備（教材として創作） | `solution` の修正 | `verify_fixed.sh` で確かめること |
+|---|---|---|---|
+| [1] 公開設定層 | 内部向けの書き出し先 `lab_exports` を Nginx が `/exports/` として配信し、ディレクトリ一覧も出す | ゲートウェイに書き出し先をマウントしない（`docker-compose.yml`）。`location ^~ /exports { return 404; }` と `autoindex off`（`gateway/nginx.conf`）。書き出し先はアプリの実行ユーザー（uid 10001）だけが読める `0700`／ファイル `0600`（`app/Dockerfile`・`app/main.py`） | 目印の応募者が内部の書き出しファイルに入っていること（正の対照）。公開パス8通り（`/exports/`、`/exports`、`//`、`..`、`%65`、大文字、作業中の `.tmp` など）が `404`/`403` で応募者情報もファイル名も返さないこと。`/lottery/` が表示されること。公開ポートはゲートウェイの `127.0.0.1:${LAB_PORT}` だけで、ゲートウェイが `/usr/share/nginx/html` 配下に何もマウントしていないこと |
+| [2] データアクセス制御層 | 結果APIがログインを確かめず、画面が付ける `member_no` を信じる。外すと全件・全項目 | `Authorization: Bearer` の本人確認を必須にし（無い・無効は `401`）、`member_no` が本人と違えば `403`。本人の応募だけを `entry_no`・`store_name`・`result` の3項目で返す。`Cache-Control: no-store`。画面も `member_no` を送らない。`/docs`・`/openapi.json` を閉じる | 未ログイン・無効トークンが `401`。M0001・M0002・目印の応募者がそれぞれ自分の応募だけを3項目で受け取ること。他人の `member_no`・空の `member_no` が `403`。どの応答にも氏名・メールアドレス・電話番号・会員番号が入らないこと |
+| [3] 承認フロー層 | 運営者1人の `PUT` で公開中ページの設定が即時に反映される | `PUT` は `lab_setting_changes` に `pending` で申請を残して `202` と `change_id` を返す。`POST /admin/api/changes/{id}/approve` で申請者と別の運営者が承認したときだけ反映し、本人の承認は `403 self_approval_forbidden`、済んだ申請の再承認は `409` | 申請直後と本人承認の後に反映されていないこと。会員・未ログインの申請と承認が拒否されること。2人目の承認で反映され、申請者・承認者・状態が記録に残ること |
+| [4] 記録層（教材用に足した関連対策） | 結果APIへのアクセスが記録されない | 許可・拒否の両方を `lab_access_log` に、だれ（`member:<内部ID>`／`anonymous`／`invalid_credential`）が、どのAPIを、どの判定で、何件返したかを記録する。氏名・連絡先・トークンは入れない。アプリのロールは `lab_access_log` に追記（INSERT）だけできる | 5回の要求がちょうど5行として順番どおりに残り、個人情報とトークンを含まないこと。アプリのロールで `lab_access_log` の読み出し・書き換え・削除、`lab_entries` の書き換え、`lab_members` の削除が `42501`（権限なし）になること |
+
+### アプリのロール `lab_app` に残る権限
+
+- `lab_members`・`lab_operators`・`lab_campaigns`・`lab_entries`：全列の `SELECT` だけ（本人確認でトークンの列を照合し、集計バッチが全応募者を書き出すため。列単位では絞っていない）
+- `lab_campaign_settings`・`lab_setting_changes`：`SELECT`・`INSERT`・`UPDATE`（`DELETE` は無し）
+- `lab_access_log`：`INSERT` だけ（読み出し・書き換え・削除は無し）。記録の読み出しは `postgres` ロールで行う
+- `public` スキーマの `CREATE` は `PUBLIC` から外している。`pg_catalog` などシステムカタログの読み出しは PostgreSQL の既定のまま残る
+
+### 検査の範囲（どこまで確かめたか）
+
+- 外向きの通信の遮断は確かめていない。`db` は `internal: true` のネットワークだけにつなぎ、ホストへポートを出していないことまでを確かめている。
+- 「事前アクセス検証の義務化」に当たるものとして `verify_fixed.sh` を置いているが、公開の操作と連動して自動で走る仕組みは作っていない。「権限設定の定期監査」に当たる定期の処理も作っていない。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 

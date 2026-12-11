@@ -1,4 +1,4 @@
-name: jusnity-lab-d143-main
+name: jusnity-lab-d143-solution
 
 services:
   db:
@@ -9,8 +9,10 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - backend
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U postgres -d lab_lottery"]
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_lottery"]
       interval: 2s
       timeout: 3s
       retries: 15
@@ -19,24 +21,30 @@ services:
     build: ./app
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_lottery
+      # 書き出し先はアプリのコンテナの中だけ（ゲートウェイとは共有しない）
       EXPORT_DIR: /srv/exports
-    volumes:
-      # 当落の集計バッチが全応募者の書き出しファイルを置く場所
-      - lab_exports:/srv/exports
     depends_on:
       db:
         condition: service_healthy
+    expose:
+      - "8000"
+    networks:
+      - frontend
+      - backend
 
   gateway:
     image: nginx:1.27-alpine
     volumes:
+      # 修正：書き出し先のボリュームはマウントしない。配信するのは設定ファイルだけ
       - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
-      # 設定の不備：内部向けの書き出し先が、公開用の静的ファイル置き場としてもマウントされている
-      - lab_exports:/usr/share/nginx/html/exports:ro
     depends_on:
       - api
     ports:
       - "127.0.0.1:${LAB_PORT:-23500}:8080"
+    networks:
+      - frontend
 
-volumes:
-  lab_exports:
+networks:
+  frontend:
+  backend:
+    internal: true

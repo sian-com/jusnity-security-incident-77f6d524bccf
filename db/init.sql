@@ -38,7 +38,7 @@ CREATE TABLE lab_entries (
     applied_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- 設定変更の申請・承認の記録（main では使われていない）
+-- 設定変更の申請・承認の記録（申請者と承認者を残す）
 CREATE TABLE lab_setting_changes (
     change_id    SERIAL PRIMARY KEY,
     campaign_id  TEXT NOT NULL REFERENCES lab_campaigns(campaign_id),
@@ -51,7 +51,7 @@ CREATE TABLE lab_setting_changes (
     status       TEXT NOT NULL DEFAULT 'pending'
 );
 
--- 当落データへのアクセス記録（main では使われていない）
+-- 当落データへのアクセス記録（氏名・連絡先・トークンは入れない）
 CREATE TABLE lab_access_log (
     log_id         BIGSERIAL PRIMARY KEY,
     at             TIMESTAMPTZ NOT NULL DEFAULT now(),
@@ -87,8 +87,14 @@ INSERT INTO lab_entries (entry_no, campaign_id, member_id, store_name, result) V
     ('E-0004', 'c1', 3, 'オンライン受付',     '落選'),
     ('E-0005', 'c1', 4, '東京都サンプル区店', '落選');
 
--- アプリ接続ロール
+-- アプリ接続ロール（使う表と操作だけを許す）
 CREATE ROLE lab_app LOGIN PASSWORD 'lab_app_demo_pass';
+REVOKE ALL ON SCHEMA public FROM PUBLIC;
 GRANT USAGE ON SCHEMA public TO lab_app;
-GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO lab_app;
-GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO lab_app;
+GRANT SELECT ON lab_members, lab_operators, lab_campaigns, lab_entries TO lab_app;
+GRANT SELECT, INSERT, UPDATE ON lab_campaign_settings TO lab_app;
+GRANT SELECT, INSERT, UPDATE ON lab_setting_changes TO lab_app;
+GRANT USAGE ON SEQUENCE lab_setting_changes_change_id_seq TO lab_app;
+-- 記録は追記だけ（アプリから書き換え・削除・読み出しはできない）
+GRANT INSERT ON lab_access_log TO lab_app;
+GRANT USAGE ON SEQUENCE lab_access_log_log_id_seq TO lab_app;

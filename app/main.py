@@ -1,7 +1,8 @@
-"""教材用の架空「抽選の当落確認」サービス（脆弱性のある構成：main）。
+"""教材用の架空「抽選の当落確認」サービス（多層修正済み：solution）。
 
 実在のサービスの実装を写したものではありません。公表された構造上の要因
-（設定の不備・想定していない操作で外部から閲覧可能）を教材として創作で置き換えています。
+（設定の不備・想定していない操作で外部から閲覧可能）と再発防止策に結び付く対策を、
+教材として創作した最小構成で示しています。
 """
 import csv
 import os
@@ -17,12 +18,13 @@ from psycopg.rows import dict_row
 from pydantic import BaseModel
 
 SERVICE = "jusnity-lottery-result-lab"
-VARIANT = "vulnerable-main"
+VARIANT = "hardened-solution"
 DATABASE_URL = os.environ["DATABASE_URL"]
 EXPORT_DIR = pathlib.Path(os.environ.get("EXPORT_DIR", "/srv/exports"))
 EXPORT_FILE = "lottery_entries_full.csv"
 EXPORT_INTERVAL_SEC = 2
 SETTING_KEYS = {"notice", "result_page_open"}
+NO_STORE = {"Cache-Control": "no-store"}
 
 
 def connect():
@@ -30,7 +32,7 @@ def connect():
 
 
 def write_export() -> None:
-    """当落の集計バッチ：全応募者の一覧を CSV に書き出す（運営の内部作業用）。"""
+    """当落の集計バッチ：全応募者の一覧を CSV に書き出す（運営の内部作業用。公開しない）。"""
     with connect() as conn:
         rows = conn.execute(
             """
@@ -48,7 +50,8 @@ def write_export() -> None:
         w.writerow(cols)
         for r in rows:
             w.writerow([r[c] for c in cols])
-    tmp.chmod(0o644)
+    # 修正：書き出しファイルはアプリの実行ユーザーだけが読める
+    tmp.chmod(0o600)
     os.replace(tmp, EXPORT_DIR / EXPORT_FILE)
 
 
@@ -67,7 +70,8 @@ async def lifespan(_app: FastAPI):
     yield
 
 
-app = FastAPI(title="lab lottery result portal", lifespan=lifespan)
+# 修正：API の一覧（/docs・/openapi.json）は公開しない
+app = FastAPI(title="lab lottery result portal", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
 
 def bearer(request: Request) -> str | None:
@@ -78,7 +82,7 @@ def bearer(request: Request) -> str | None:
 
 
 def err(status: int, detail: str) -> JSONResponse:
-    return JSONResponse(status_code=status, content={"detail": detail})
+    return JSONResponse(status_code=status, content={"detail": detail}, headers=NO_STORE)
 
 
 def member_by_token(conn, token: str | None):
@@ -111,6 +115,25 @@ def campaign_info(conn, cid: str):
     }
 
 
+def audit(conn, actor: str, endpoint: str, target: str, decision: str, status_code: int, returned_count: int) -> None:
+    """当落データへのアクセスを記録する。氏名・連絡先・トークンは入れない。"""
+    conn.execute(
+        """
+        INSERT INTO lab_access_log (actor, endpoint, target, decision, status_code, returned_count)
+        VALUES (%s, %s, %s, %s, %s, %s)
+        """,
+        (actor, endpoint, target, decision, status_code, returned_count),
+    )
+
+
+def require_operator(conn, request: Request):
+    tok = bearer(request)
+    op = operator_by_token(conn, tok)
+    if op is None:
+        return None, err(401 if tok is None else 403, "operator_only")
+    return op, None
+
+
 @app.get("/ready")
 def ready():
     with connect() as conn:
@@ -134,9 +157,8 @@ fetch('/api/campaigns/c1').then(r => r.json()).then(d => {
 });
 document.getElementById('go').addEventListener('click', async () => {
   const h = {Authorization: 'Bearer ' + document.getElementById('tok').value};
-  const me = await (await fetch('/api/me', {headers: h})).json();
-  // 画面は本人の会員番号を付けて呼ぶ。サーバーはこの値をそのまま信じて絞り込む
-  const r = await fetch('/api/campaigns/c1/results?member_no=' + encodeURIComponent(me.member_no || ''), {headers: h});
+  // 修正：だれの結果かはサーバーがログイン中の本人から決める（画面から会員番号を渡さない）
+  const r = await fetch('/api/campaigns/c1/results', {headers: h});
   const d = await r.json();
   document.getElementById('out').textContent =
     (d.items || []).map(x => x.entry_no + ' ' + x.store_name + ' ' + x.result).join('\\n');
@@ -167,30 +189,44 @@ def me(request: Request):
         m = member_by_token(conn, bearer(request))
     if m is None:
         return err(401, "authentication_required")
-    return {"member_no": m["member_no"], "display_name": m["full_name"]}
+    return JSONResponse({"member_no": m["member_no"], "display_name": m["full_name"]}, headers=NO_STORE)
 
 
 @app.get("/api/campaigns/{cid}/results")
-def results(cid: str, member_no: str | None = None):
-    # 脆弱性：ログインの確認をせず、画面が付けてくる member_no をそのまま信じて絞り込む。
-    # member_no を外す・書き換えるという「画面では行わない操作」で、全応募者の全項目が返る。
+def results(cid: str, request: Request, member_no: str | None = None):
+    target = f"campaign:{cid}"
     with connect() as conn:
+        tok = bearer(request)
+        member = member_by_token(conn, tok)
+        # 修正1：ログイン（本人確認）を必須にする
+        if member is None:
+            audit(conn, "anonymous" if tok is None else "invalid_credential", "api_results", target,
+                  "denied_unauthenticated", 401, 0)
+            return err(401, "authentication_required")
+        actor = f"member:{member['member_id']}"
+        # 修正2：画面から来た member_no は信じない。本人と違えば拒否する
+        if member_no is not None and member_no != member["member_no"]:
+            audit(conn, actor, "api_results", target, "denied_forbidden", 403, 0)
+            return err(403, "forbidden")
         info = campaign_info(conn, cid)
         if info is None:
+            audit(conn, actor, "api_results", target, "denied_not_found", 404, 0)
             return err(404, "not_found")
         if not info["result_page_open"]:
+            audit(conn, actor, "api_results", target, "denied_closed", 403, 0)
             return err(403, "result_page_closed")
-        sql = """
-            SELECT e.entry_no, m.member_no, m.full_name, m.email, m.phone, e.store_name, e.result
-              FROM lab_entries e JOIN lab_members m ON m.member_id = e.member_id
-             WHERE e.campaign_id = %s
-        """
-        params: list = [cid]
-        if member_no:
-            sql += " AND m.member_no = %s"
-            params.append(member_no)
-        rows = conn.execute(sql + " ORDER BY e.entry_no", params).fetchall()
-    return {"campaign_id": cid, "count": len(rows), "items": rows}
+        # 修正3：本人の応募だけを、画面に要る項目だけ返す（氏名・連絡先・会員番号は返さない）
+        rows = conn.execute(
+            """
+            SELECT e.entry_no, e.store_name, e.result
+              FROM lab_entries e
+             WHERE e.campaign_id = %s AND e.member_id = %s
+             ORDER BY e.entry_no
+            """,
+            (cid, member["member_id"]),
+        ).fetchall()
+        audit(conn, actor, "api_results", target, "allowed", 200, len(rows))
+    return JSONResponse({"campaign_id": cid, "items": rows}, headers=NO_STORE)
 
 
 class SettingBody(BaseModel):
@@ -198,26 +234,80 @@ class SettingBody(BaseModel):
 
 
 @app.put("/admin/api/campaigns/{cid}/settings/{key}")
-def put_setting(cid: str, key: str, body: SettingBody, request: Request):
-    tok = bearer(request)
+def request_setting_change(cid: str, key: str, body: SettingBody, request: Request):
     with connect() as conn:
-        op = operator_by_token(conn, tok)
-        if op is None:
-            return err(401 if tok is None else 403, "operator_only")
+        op, denied = require_operator(conn, request)
+        if denied:
+            return denied
         if key not in SETTING_KEYS:
             return err(400, "unknown_setting")
         if key == "result_page_open" and body.value not in ("true", "false"):
             return err(400, "invalid_value")
         if campaign_info(conn, cid) is None:
             return err(404, "not_found")
-        # 承認なし：運営者1人の操作で、公開中のページの設定が即時に反映される
-        conn.execute(
+        # 修正：すぐには反映しない。申請として残し、別の運営者の承認を待つ
+        row = conn.execute(
             """
-            INSERT INTO lab_campaign_settings (campaign_id, key, value, updated_by, updated_at)
-            VALUES (%s, %s, %s, %s, now())
-            ON CONFLICT (campaign_id, key)
-            DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
+            INSERT INTO lab_setting_changes (campaign_id, key, value, requested_by, status)
+            VALUES (%s, %s, %s, %s, 'pending')
+            RETURNING change_id
             """,
             (cid, key, body.value, op["login"]),
-        )
-    return {"applied": True, "campaign_id": cid, "key": key, "value": body.value}
+        ).fetchone()
+    return JSONResponse(
+        status_code=202,
+        content={"change_id": row["change_id"], "status": "pending", "applied": False},
+        headers=NO_STORE,
+    )
+
+
+@app.get("/admin/api/changes")
+def list_changes(request: Request):
+    with connect() as conn:
+        _op, denied = require_operator(conn, request)
+        if denied:
+            return denied
+        rows = conn.execute(
+            """
+            SELECT change_id, campaign_id, key, value, requested_by, requested_at::text AS requested_at,
+                   approved_by, approved_at::text AS approved_at, status
+              FROM lab_setting_changes ORDER BY change_id
+            """
+        ).fetchall()
+    return JSONResponse({"items": rows}, headers=NO_STORE)
+
+
+@app.post("/admin/api/changes/{change_id}/approve")
+def approve_change(change_id: int, request: Request):
+    with connect() as conn:
+        op, denied = require_operator(conn, request)
+        if denied:
+            return denied
+        with conn.transaction():
+            ch = conn.execute(
+                "SELECT change_id, campaign_id, key, value, requested_by, status FROM lab_setting_changes "
+                "WHERE change_id = %s FOR UPDATE",
+                (change_id,),
+            ).fetchone()
+            if ch is None:
+                return err(404, "not_found")
+            if ch["status"] != "pending":
+                return err(409, "not_pending")
+            # 修正：申請者本人は承認できない（2人目の確認を必須にする）
+            if ch["requested_by"] == op["login"]:
+                return err(403, "self_approval_forbidden")
+            conn.execute(
+                """
+                INSERT INTO lab_campaign_settings (campaign_id, key, value, updated_by, updated_at)
+                VALUES (%s, %s, %s, %s, now())
+                ON CONFLICT (campaign_id, key)
+                DO UPDATE SET value = EXCLUDED.value, updated_by = EXCLUDED.updated_by, updated_at = now()
+                """,
+                (ch["campaign_id"], ch["key"], ch["value"], op["login"]),
+            )
+            conn.execute(
+                "UPDATE lab_setting_changes SET status = 'applied', approved_by = %s, approved_at = now() "
+                "WHERE change_id = %s",
+                (op["login"], change_id),
+            )
+    return JSONResponse({"change_id": change_id, "status": "applied"}, headers=NO_STORE)
